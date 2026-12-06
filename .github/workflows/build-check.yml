@@ -6,6 +6,20 @@ on:
   pull_request:
 
 jobs:
+  # セキュリティ上重要なファイル(依存・ワークフロー等)の差分を検出する
+  # 検出時は意図的に失敗し、マージ前の目視確認を促す(必須チェックには含めない)
+  sensitive-diff:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 比較元コミットとの差分を取るため全履歴を取得する
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 0
+
+      # スクリプトは git のみ使用するため、pnpm / Node のセットアップは行わない
+      - run: bash scripts/security/check-sensitive-diff.sh "${{ github.event.pull_request.base.sha }}"
+
   # アプリケーションのビルドと成果物の検証を行う
   build:
     runs-on: ubuntu-latest
@@ -24,9 +38,6 @@ jobs:
         with:
           node-version: '24'
           cache: 'pnpm'
-
-      # セキュリティ上重要なファイルの差分を検出する
-      - run: pnpm security:diff "${{ github.event.pull_request.base.sha }}"
 
       # lockfile に従って依存関係をインストールする
       # lockfile と package.json に差分がある場合は失敗する
