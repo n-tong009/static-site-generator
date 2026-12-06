@@ -1,0 +1,131 @@
+# main の変更を sample_page へ自動で取り込むワークフロー
+# PR 作成 → 重要ファイル差分チェック → マージ結果のビルド検証 → 自動マージ → Pages デプロイ起動
+#
+# 注意(GitHub の仕様):
+# - GITHUB_TOKEN で作成した PR では build-check.yml(pull_request) が起動しないため、検証は本ワークフロー内で行う
+# - GITHUB_TOKEN によるマージでは pages.yml(push) が起動しないため、workflow_dispatch で明示的に起動する
+name: Sync sample_page
+
+on:
+  # main ブランチに push されたときに自動実行する
+  push:
+    branches:
+      - main
+
+  # GitHub Actions の画面から手動実行できるようにする
+  workflow_dispatch:
+
+permissions:
+  # sample_page へのマージに必要
+  contents: write
+  # PR の作成・コメント・マージに必要
+  pull-requests: write
+  # pages.yml の workflow_dispatch 起動に必要
+  actions: write
+
+# 同期処理が同時に複数走らないように制御する
+concurrency:
+  group: sync-sample-page
+  cancel-in-progress: false
+
+env:
+  BASE_BRANCH: sample_page
+  HEAD_BRANCH: main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      # 差分比較とローカルマージのため全履歴を取得する
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ env.HEAD_BRANCH }}
+          fetch-depth: 0
+
+      # sample_page に未取り込みのコミットがあるか確認する
+      - id: diff
+        run: |
+          count="$(git rev-list --count "origin/${BASE_BRANCH}..origin/${HEAD_BRANCH}")"
+          echo "Commits to sync: ${count}"
+          echo "count=${count}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(git rev-parse "origin/${HEAD_BRANCH}")" >> "$GITHUB_OUTPUT"
+
+      # 既存のオープン PR を再利用し、なければ新規作成する
+      - id: pr
+        if: steps.diff.outputs.count != '0'
+        run: |
+          number="$(gh pr list --base "${BASE_BRANCH}" --head "${HEAD_BRANCH}" --state open --json number --jq '.[0].number')"
+          if [[ -z "${number}" ]]; then
+            url="$(gh pr create --base "${BASE_BRANCH}" --head "${HEAD_BRANCH}" \
+              --title "chore: sync ${HEAD_BRANCH} into ${BASE_BRANCH}" \
+              --body "${HEAD_BRANCH} の変更を ${BASE_BRANCH} へ取り込む自動PR。検証通過時は Sync sample_page ワークフローが自動マージする。")"
+            number="${url##*/}"
+          fi
+          echo "PR #${number}"
+          echo "number=${number}" >> "$GITHUB_OUTPUT"
+
+      # 重要ファイル(依存・ワークフロー等)の変更があれば自動マージせず停止する
+      - id: sensitive
+        if: steps.diff.outputs.count != '0'
+        run: bash scripts/security/check-sensitive-diff.sh "origin/${BASE_BRANCH}"
+
+      # マージ結果をローカルで再現し、コンフリクトがあれば停止する(push はしない)
+      - id: merge
+        if: steps.diff.outputs.count != '0'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B sync-check "origin/${BASE_BRANCH}"
+          git merge --no-ff --no-edit "${{ steps.diff.outputs.head_sha }}"
+
+      # pnpm を利用できるようにセットアップする
+      - if: steps.diff.outputs.count != '0'
+        uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6
+
+      # Node.js をセットアップし、pnpm のキャッシュを有効化する
+      - if: steps.diff.outputs.count != '0'
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      # マージ結果に対して build-check.yml と同じ検証を行う
+      - id: build
+        if: steps.diff.outputs.count != '0'
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm build:stg
+          EXPECTED_ENV=STG pnpm verify
+          pnpm build:prod
+          EXPECTED_ENV=PROD pnpm verify
+          test -f dist/index.html
+          test -f dist/sitemap.xml
+          test -f dist/robots.txt
+          test -f dist/.build-manifest.json
+
+      # 検証済みの main の先頭コミットと一致する場合のみマージする
+      - if: steps.diff.outputs.count != '0'
+        run: gh pr merge "${{ steps.pr.outputs.number }}" --merge --match-head-commit "${{ steps.diff.outputs.head_sha }}"
+
+      # GITHUB_TOKEN のマージでは pages.yml が起動しないため明示的に起動する
+      - if: steps.diff.outputs.count != '0'
+        run: gh workflow run pages.yml --ref "${BASE_BRANCH}"
+
+      # 途中で停止した場合は理由を PR にコメントし、手動確認を促す
+      - if: failure() && steps.pr.outputs.number != ''
+        run: |
+          if [[ "${{ steps.sensitive.outcome }}" == 'failure' ]]; then
+            reason='重要ファイル(依存・ワークフロー等)の変更を検出'
+          elif [[ "${{ steps.merge.outcome }}" == 'failure' ]]; then
+            reason="${BASE_BRANCH} とのコンフリクトを検出"
+          elif [[ "${{ steps.build.outcome }}" == 'failure' ]]; then
+            reason='マージ結果のビルド検証に失敗'
+          else
+            reason='自動同期処理が失敗'
+          fi
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          gh pr comment "${{ steps.pr.outputs.number }}" --body "自動マージを停止: ${reason}。内容を確認のうえ手動でマージしてください。 ${run_url}"
