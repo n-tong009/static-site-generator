@@ -48,7 +48,8 @@ managed-settings 散文 + 本リポジトリ規約由来。Claude が自発的�
 
 ## 環境レベルの防御（参考・Claude 管轄外）
 
-- **依存取得経路**: `registry.npmjs.org` を直接利用。`pnpm-lock.yaml` の sha512 integrity による改ざん検出 + `min-release-age=7`(公開後7日未満を除外) + `ignore-scripts=true`(インストールスクリプト無効化)が供給網防御の主軸
+- **依存取得経路**: `registry.npmjs.org` を直接利用。`pnpm-lock.yaml` の sha512 integrity による改ざん検出 + `minimumReleaseAge: 10080`(公開後7日未満を除外) + `ignoreScripts: true`(インストールスクリプト無効化)が供給網防御の主軸
+  - ※ これらの設定の置き場所は `pnpm-workspace.yaml`。**pnpm 11 は `.npmrc` を auth / registry 専用に変更した**ため、`.npmrc` に書くとエラーも出さずに無視され既定値(`minimumReleaseAge` は 1440 分 = 1 日)に落ちる。過去に `min-release-age=7` という無効キーで同種の失敗をしているので、変更時は必ず `pnpm-workspace.yaml` 側を触ること
   - ※ 旧構成の `npm.flatt.tech`(Flatt Security のスキャン型プロキシ)は tarball を `registry.npmjs.org` へ 302 リダイレクトする設計で、スキャン経路としても egress 許可ドメインとしても機能せず廃止
 - **CI Actions の SHA ピン留め**: `.github/workflows/*` の `uses:` は可変タグでなく commit SHA 固定(コメントにタグ併記)。アクション側侵害時の汚染版引き込みを防止。更新は SHA 単位で
 
